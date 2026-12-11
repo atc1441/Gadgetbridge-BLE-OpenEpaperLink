@@ -85,8 +85,35 @@ public final class OEPLStatusStore {
     public static final String LAST_SCAN_DURATION = "oepl_stat_scan_duration";
     public static final String LAST_RSSI = "oepl_stat_rssi";
     public static final String LAST_COUNTER = "oepl_stat_counter";
+    /**
+     * When an advertisement was last heard from this display - not when it was last talked to.
+     * <p>
+     * The two are worth keeping apart. A display is written to for a few seconds every quarter
+     * of an hour and is asleep in between, so "last connected" says nothing about whether it is
+     * still on the wall and still has a battery. The advertisement does: it is sent on the
+     * display's own, every couple of seconds, and the moment one was last heard is the one fact
+     * that tells a working display from one that has gone quiet.
+     */
+    public static final String LAST_ADVERT_MILLIS = "oepl_stat_advert_millis";
+
+    // what the display says is on its panel, and why it last woke
+    /** The dataVer of the picture the display reports, 0 for a screen it drew itself. */
+    public static final String SHOWN_IMAGE_VERSION = "oepl_stat_shown_version";
+    /** Whether that is the picture we last sent it. */
+    public static final String SHOWN_IMAGE_IS_OURS = "oepl_stat_shown_is_ours";
+    /** The summary we last asked for a resend because of; see OEPLUpdateScheduler. */
+    public static final String SHOWN_IMAGE_REACTED = "oepl_stat_shown_reacted";
+    /** And the wake-up byte we last saw, for the same reason: a change is a change once. */
+    public static final String WAKE_BYTE_REACTED = "oepl_stat_wake_reacted";
+    /** The wake-up reason as last broadcast, one of {@code OEPLProtocol.WOKE_*}, or -1. */
+    public static final String LAST_WAKE_REASON = "oepl_stat_wake_reason";
+    public static final String LAST_WAKE_MILLIS = "oepl_stat_wake_millis";
 
     // what the display told us about itself, beyond what OEPLPrefs already keeps
+    /** When the firmware it is running was built, as the display spells it. */
+    public static final String FIRMWARE_BUILT = "oepl_stat_firmware_built";
+    /** When the display last started, worked out from the uptime it reported. */
+    public static final String STARTED_MILLIS = "oepl_stat_started_millis";
     public static final String CONFIG_SUMMARY = "oepl_stat_config";
     public static final String CAPABILITIES = "oepl_stat_capabilities";
     public static final String SETTINGS_VERSION = "oepl_stat_settings_version";
@@ -162,14 +189,101 @@ public final class OEPLStatusStore {
                 .apply();
     }
 
+    /** An advertisement was heard, whatever it turned out to say. */
+    public static void recordHeard(final String address) {
+        prefs(address).edit()
+                .putLong(LAST_ADVERT_MILLIS, System.currentTimeMillis())
+                .apply();
+    }
+
     public static void recordAdvertisementCounter(final String address, final int counter) {
         if (counter >= 0) {
             prefs(address).edit().putInt(LAST_COUNTER, counter).apply();
         }
     }
 
+    /**
+     * What an advertisement said about the panel itself: the picture on it and why the display
+     * last woke. Only written where the display actually says so - an older firmware leaves
+     * both alone rather than overwriting them with "unknown".
+     */
+    public static void recordAdvertisedState(final String address,
+                                             final OEPLUpdateScheduler.Advertisement seen) {
+        if (seen == null) {
+            return;
+        }
+        final SharedPreferences p = prefs(address);
+        final SharedPreferences.Editor edit = p.edit();
+        if (seen.saysWhatItShows()) {
+            final long ours = p.getLong(OEPLPrefs.LAST_IMAGE_CRC, 0L);
+            edit.putBoolean(SHOWN_IMAGE_IS_OURS, seen.shows(ours));
+            if (seen.showsItsOwnScreen()) {
+                edit.putLong(SHOWN_IMAGE_VERSION, 0L);
+            }
+        }
+        if (seen.wakeReason() >= 0) {
+            edit.putInt(LAST_WAKE_REASON, seen.wakeReason())
+                    .putLong(LAST_WAKE_MILLIS, System.currentTimeMillis());
+        }
+        edit.apply();
+    }
+
+    /**
+     * What the display answered about itself. The firmware version goes where the
+     * advertisement would have put it, because it is the same number from a better source -
+     * everything that reads it keeps reading one key.
+     */
+    public static void recordSystemInfo(final String address,
+                                        final OEPLProtocol.SystemInfo info) {
+        if (info == null) {
+            return;
+        }
+        final SharedPreferences.Editor edit = prefs(address).edit();
+        if (info.firmwareVersion > 0) {
+            edit.putInt(OEPLPrefs.DETECTED_FIRMWARE, info.firmwareVersion);
+        }
+        if (!info.built.isEmpty()) {
+            edit.putString(FIRMWARE_BUILT, info.built);
+        }
+        if (info.uptimeMillis > 0) {
+            // kept as the moment it started rather than as an age, so the overview can say how
+            // long ago that was without the figure going stale in the file
+            edit.putLong(STARTED_MILLIS, System.currentTimeMillis() - info.uptimeMillis);
+        }
+        if (info.panelTemperature > -60 && info.panelTemperature < 90) {
+            edit.putInt(OEPLPrefs.LAST_PANEL_TEMPERATURE, info.panelTemperature);
+        }
+        if (info.batteryMillivolts > 1000 && info.batteryMillivolts < 5000) {
+            edit.putInt(OEPLPrefs.LAST_BATTERY_MV, info.batteryMillivolts);
+        }
+        edit.apply();
+    }
+
+    /** The whole answer to the image read, which is more than an advertisement can carry. */
+    public static void recordShownImage(final String address,
+                                        final OEPLProtocol.ShownImage shown,
+                                        final boolean ours) {
+        if (shown == null) {
+            return;
+        }
+        prefs(address).edit()
+                .putLong(SHOWN_IMAGE_VERSION, shown.dataVersion)
+                .putBoolean(SHOWN_IMAGE_IS_OURS, ours)
+                .apply();
+    }
+
+    /**
+     * The display answered over a link, so there was contact - which is the strongest form of
+     * having been seen there is, stronger than an advertisement that was picked up in passing.
+     * Both moments are written: one is "when was it last on the line", the other "when was it
+     * last there at all".
+     */
     public static void recordConnect(final String address) {
-        prefs(address).edit().putLong(LAST_CONNECT_MILLIS, System.currentTimeMillis()).apply();
+        final long now = System.currentTimeMillis();
+        prefs(address).edit()
+                .putLong(LAST_CONNECT_MILLIS, now)
+                .putLong(OEPLPrefs.LAST_SEEN_MILLIS, now)
+                .apply();
     }
 
     /** What the display answered to the configuration read, condensed into one line each. */
@@ -214,6 +328,7 @@ public final class OEPLStatusStore {
      * about pictures.
      */
     public static void recordCommand(final String address, final String what) {
+        OEPLEventLog.note(address, OEPLEventLog.DID, what);
         prefs(address).edit().putString(LAST_RESULT, what)
                 .putLong(LAST_RESULT_MILLIS, System.currentTimeMillis())
                 .putLong(LAST_RUN_MILLIS, System.currentTimeMillis())

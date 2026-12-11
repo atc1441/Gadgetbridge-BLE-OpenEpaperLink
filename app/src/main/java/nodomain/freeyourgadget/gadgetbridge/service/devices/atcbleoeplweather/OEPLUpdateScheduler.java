@@ -90,6 +90,15 @@ public final class OEPLUpdateScheduler {
     public static final String REASON_FOLLOW_UP = "follow-up";
     /** Putting the card back on a display whose firmware has just been replaced. */
     public static final String REASON_RESTORE = "restore";
+    /**
+     * The display has broadcast that it is no longer showing our picture - it restarted, and
+     * what is on the panel is the screen the firmware draws for itself.
+     * <p>
+     * An automatic reason like the timer and the advertisement, so the quiet window holds it
+     * back: a display that restarts at three in the morning gets its card at the end of the
+     * window rather than waking the household's Bluetooth for it.
+     */
+    public static final String REASON_RESTART = "restart";
 
     /**
      * How long a run may spend fetching content before the radio comes up. Everything happens
@@ -205,9 +214,21 @@ public final class OEPLUpdateScheduler {
             LOG.info("{} is due again in {} s ({}{})", address, (due - now) / 1000,
                     when.name().toLowerCase(java.util.Locale.ROOT),
                     due != planned ? ", after the quiet hours" : "");
+            OEPLEventLog.note(address, OEPLEventLog.PLAN, "next attempt in ",
+                    minutes(due - now), " (", when.name().toLowerCase(java.util.Locale.ROOT),
+                    due != planned ? ", after the quiet hours)" : ")");
         } catch (final Exception e) {
             LOG.error("could not arm the update alarm for {}", address, e);
         }
+    }
+
+    /** A span in the units somebody reading a log thinks in, rather than in milliseconds. */
+    private static String minutes(final long millis) {
+        final long seconds = Math.max(0, millis) / 1000L;
+        if (seconds < 90) {
+            return seconds + " s";
+        }
+        return seconds < 5400 ? (seconds + 30) / 60 + " min" : (seconds + 1800) / 3600 + " h";
     }
 
     /**
@@ -432,6 +453,7 @@ public final class OEPLUpdateScheduler {
             return;
         }
         OEPLStatusStore.recordTrigger(address, reason);
+        OEPLEventLog.note(address, OEPLEventLog.RUN, "asked for by the ", reason);
 
         if (device.isConnected()) {
             // Whatever that link is doing has the display, and cutting in would disconnect
@@ -441,6 +463,7 @@ public final class OEPLUpdateScheduler {
             // by hand comes back on the ladder, within the minute, instead of at the end of an
             // interval that may be a day long.
             LOG.debug("{} is already connected, letting that run its course", address);
+            OEPLEventLog.note(address, OEPLEventLog.HELD, "already on the line, put behind it");
             armNext(context, address, REASON_MANUAL.equals(reason)
                     || owesSomething(GBApplication.getDeviceSpecificSharedPrefs(address)));
             return;
@@ -449,11 +472,13 @@ public final class OEPLUpdateScheduler {
             // a previous run is still working through its attempts; cutting in would only
             // disconnect underneath it, and it arms the next alarm itself when it is done
             LOG.debug("{} is still being tried, letting that attempt finish", address);
+            OEPLEventLog.note(address, OEPLEventLog.HELD, "an attempt is still running");
             armNext(context, address, true);
             return;
         }
         if (!bluetoothReady(context)) {
             LOG.info("Bluetooth is off, nothing to do for {} yet", address);
+            OEPLEventLog.note(address, OEPLEventLog.HELD, "Bluetooth is off");
             OEPLStatusStore.recordFailure(address, "bluetooth off");
             armNext(context, address, true);
             return;
@@ -469,6 +494,8 @@ public final class OEPLUpdateScheduler {
             final long until = OEPLQuietHours.endOfWindow(prefs, System.currentTimeMillis());
             LOG.info("{} is in its quiet hours, {} min to go", address,
                     (until - System.currentTimeMillis()) / 60_000);
+            OEPLEventLog.note(address, OEPLEventLog.HELD, "quiet hours, ",
+                    minutes(until - System.currentTimeMillis()), " to go");
             OEPLStatusStore.recordWaiting(address, "quiet until "
                     + OEPLQuietHours.asTime(OEPLQuietHours.endMinute(prefs)));
             armNext(context, address, false);
@@ -482,6 +509,8 @@ public final class OEPLUpdateScheduler {
             // it has been asked to blink or to go to sleep - then the connection is the point
             // and the picture is not.
             LOG.info("{} for {}, skipping this update", waitingFor, address);
+            OEPLEventLog.note(address, OEPLEventLog.HELD, waitingFor,
+                    ", so there is nothing to put on it yet");
             OEPLStatusStore.recordWaiting(address, waitingFor);
             armIdle(context, address);
             return;
@@ -511,14 +540,24 @@ public final class OEPLUpdateScheduler {
             if (seen == null) {
                 LOG.info("{} did not show up within {} s, trying again later",
                         address, SCAN_MILLIS / 1000);
+                OEPLEventLog.note(address, OEPLEventLog.UNHEARD, "nothing heard in ",
+                        SCAN_MILLIS / 1000, " s, trying again later");
                 OEPLStatusStore.recordFailure(address, "not in range");
                 armNext(context, address, true);
                 return;
             }
             storeAdvertisement(address, seen);
+            if (lostOurPicture(address, seen)) {
+                // no second run for it: this one is about to send a picture anyway, and the
+                // cache it would have been skipped against has just been dropped
+                LOG.info("{} has lost the picture we sent it, this run replaces it", address);
+                OEPLEventLog.note(address, OEPLEventLog.SHOWS,
+                        "not our card any more, and this run replaces it");
+            }
         }
 
         OEPLStatusStore.recordAttempt(address);
+        OEPLEventLog.note(address, OEPLEventLog.LINK, "trying to reach it");
         // armed as a retry straight away: should the attempts below lead nowhere, or the process
         // be recycled before they finish, this is what brings us back. A run that does finish
         // re-arms the proper interval through noteSuccess.
@@ -853,6 +892,15 @@ public final class OEPLUpdateScheduler {
         OEPLStatusStore.recordScan(address, true, best.rssi, 0);
         storeAdvertisement(address, best);
 
+        if (lostOurPicture(address, best)) {
+            LOG.info("{} is not showing the picture we sent it any more, sending it again",
+                    address);
+            OEPLEventLog.note(address, OEPLEventLog.SHOWS,
+                    "not our card any more, so it goes out again");
+            run(context, address, REASON_RESTART);
+            return;
+        }
+
         final SharedPreferences prefs = GBApplication.getDeviceSpecificSharedPrefs(address);
         final long due = prefs.getLong(OEPLStatusStore.NEXT_DUE_MILLIS, 0L);
         final long now = System.currentTimeMillis();
@@ -860,6 +908,8 @@ public final class OEPLUpdateScheduler {
         // waking the phone a second time for the same picture
         if (due > 0 && now + 60_000L >= due) {
             LOG.info("{} is in range and a picture is due, pushing it now", address);
+            OEPLEventLog.note(address, OEPLEventLog.RUN,
+                    "in range and a card was due, so now rather than at the alarm");
             run(context, address, REASON_ADVERTISEMENT);
         }
     }
@@ -867,8 +917,121 @@ public final class OEPLUpdateScheduler {
     private static void storeAdvertisement(final String address, final Advertisement seen) {
         LOG.info("{} is in range: {} mV, {} C, firmware {}, rssi {}", address,
                 seen.batteryMillivolts, seen.temperature, seen.firmwareVersion, seen.rssi);
+        OEPLEventLog.note(address, OEPLEventLog.HEARD, describe(address, seen));
+        OEPLStatusStore.recordHeard(address);
         OEPLPrefs.storeFromAdvertisement(address, seen);
         OEPLStatusStore.recordAdvertisementCounter(address, seen.counter);
+        OEPLStatusStore.recordAdvertisedState(address, seen);
+    }
+
+    /**
+     * One advertisement written out: what it measured, how loud it was, and - on a firmware
+     * that says so - what is on its panel and why it last woke.
+     * <p>
+     * This is the line the log is really for. A display is awake for a few seconds at a time, so
+     * a row of these is the only record of a battery going down over weeks, of a display that
+     * was heard every ten minutes and then not for a day, or of the restart that explains why
+     * the picture went out again at an odd hour.
+     */
+    private static String describe(final String address, final Advertisement seen) {
+        final StringBuilder line = new StringBuilder();
+        line.append(seen.batteryMillivolts > 0 ? seen.batteryMillivolts + " mV" : "battery ?");
+        if (seen.temperature != CardRenderer.NO_VALUE) {
+            line.append(", ").append(seen.temperature).append(" C");
+        }
+        if (seen.rssi != 0) {
+            line.append(", ").append(seen.rssi).append(" dBm");
+        }
+        if (seen.counter >= 0) {
+            line.append(", counter ").append(seen.counter);
+        }
+        if (seen.saysWhatItShows()) {
+            final long ours = GBApplication.getDeviceSpecificSharedPrefs(address)
+                    .getLong(OEPLPrefs.LAST_IMAGE_CRC, 0L);
+            line.append(seen.shows(ours) ? ", shows our card"
+                    : seen.showsItsOwnScreen() ? ", shows its own screen" : ", shows something else");
+        }
+        if (seen.wakeReason() > 0) {
+            line.append(", woke for ").append(woke(seen.wakeReason()))
+                    .append(" (").append(seen.wakeEvents()).append(")");
+        }
+        return line.toString();
+    }
+
+    /** The wake-up reason as one word for the log; the overview says it in full. */
+    private static String woke(final int reason) {
+        switch (reason) {
+            case OEPLProtocol.WOKE_BOOT: return "a restart";
+            case OEPLProtocol.WOKE_GPIO: return "a GPIO";
+            case OEPLProtocol.WOKE_NFC: return "an NFC tap";
+            case OEPLProtocol.WOKE_BUTTON_1: return "button 1";
+            case OEPLProtocol.WOKE_BUTTON_2: return "button 2";
+            case OEPLProtocol.WOKE_BUTTON_3: return "button 3";
+            case OEPLProtocol.WOKE_FAILED_FIRMWARE: return "a firmware that failed";
+            case OEPLProtocol.WOKE_FIRST_BOOT: return "its first start";
+            case OEPLProtocol.WOKE_NETWORK_SCAN: return "a network scan";
+            case OEPLProtocol.WOKE_WATCHDOG: return "a watchdog restart";
+            default: return "reason " + reason;
+        }
+    }
+
+    /**
+     * Whether the display has lost the picture we gave it - and if it has, forgets that picture,
+     * so that the next run does not find the card unchanged and send nothing.
+     * <p>
+     * A display that restarts draws its own screen and broadcasts the summary of "nothing
+     * transferred" from then on. Until now nothing noticed: the phone remembered the picture it
+     * had sent, found the freshly rendered one identical, and left the display showing a status
+     * screen until the content itself happened to change - which on a quiet day is the next
+     * morning.
+     * <p>
+     * Two things say so, and either is enough.
+     * <p>
+     * <b>What it shows.</b> The summary of the picture on the panel against the summary of the
+     * picture we last got onto it. This is the exact answer, and it is the one that catches a
+     * display somebody else has written to as well.
+     * <p>
+     * <b>Why it last woke.</b> A display that says it has restarted has not kept the picture,
+     * whatever else it says, and this is the only one of the two that works when there is
+     * nothing to compare: after a first start the panel is empty, and a phone that has just
+     * been set up - or has had its app reinstalled - remembers no picture it could miss. The
+     * comparison above bails out there, and the display would have kept its empty panel until
+     * the content happened to change.
+     * <p>
+     * Both react to a change rather than to a state, each with its own note of what it last
+     * reacted to. A resend that does not take - the display carried out of range, a transfer
+     * that broke off - leaves the display saying exactly the same thing in every batch of
+     * advertisements that follows, and reacting to the state would be a connection attempt
+     * every few minutes all night. The wake-up byte is noted whatever it says, so that a
+     * button press is not mistaken for a change the next time one matters; only a restart is
+     * acted on, because a press keeps the picture.
+     */
+    static boolean lostOurPicture(final String address, final Advertisement seen) {
+        final SharedPreferences prefs = GBApplication.getDeviceSpecificSharedPrefs(address);
+        final SharedPreferences.Editor edit = prefs.edit();
+        boolean lost = false;
+
+        final long ours = prefs.getLong(OEPLPrefs.LAST_IMAGE_CRC, 0L);
+        if (seen.saysWhatItShows() && ours != 0L && !seen.shows(ours)
+                && seen.imageCrc != prefs.getInt(OEPLStatusStore.SHOWN_IMAGE_REACTED, -1)) {
+            edit.putInt(OEPLStatusStore.SHOWN_IMAGE_REACTED, seen.imageCrc);
+            lost = true;
+        }
+
+        if (seen.wakeByte >= 0
+                && seen.wakeByte != prefs.getInt(OEPLStatusStore.WAKE_BYTE_REACTED, -1)) {
+            edit.putInt(OEPLStatusStore.WAKE_BYTE_REACTED, seen.wakeByte);
+            if (seen.wokeFromRestart()) {
+                lost = true;
+            }
+        }
+
+        if (lost) {
+            // the note the transfer would have been skipped against; see renderAndSend
+            edit.putLong(OEPLPrefs.LAST_IMAGE_CRC, 0L);
+        }
+        edit.apply();
+        return lost;
     }
 
     // ------------------------------------------------------------------ bluetooth plumbing
@@ -962,9 +1125,17 @@ public final class OEPLUpdateScheduler {
     /**
      * What the tag broadcasts without being asked:
      * version, hardware type, firmware, capabilities, battery, temperature and a counter.
+     * <p>
+     * Newer firmware adds what the panel is showing and why the display last woke, behind the
+     * eleven bytes above and without touching the version byte - a receiver that knows only
+     * those eleven reads them as it always did and ignores the rest, while one that knows these
+     * finds them because the block is longer. So the length is what decides here, field by
+     * field: the two were added one after the other, and a display may carry either.
      */
     public static class Advertisement {
         public static final int CAPABILITY_COMPRESSION = 0x02;
+        /** The display says it broadcasts what it is showing and why it woke. */
+        public static final int CAPABILITY_EXTENDED = 0x0200;
 
         public int version = -1;
         public int hardwareType = -1;
@@ -975,9 +1146,48 @@ public final class OEPLUpdateScheduler {
         /** Signal strength of the advertisement we heard, in dBm; 0 when unknown. */
         public int rssi;
         public int counter = -1;
+        /** The display's summary of the picture on the panel, or -1 when it does not say. */
+        public int imageCrc = -1;
+        /** Why it last woke and how often, as the one byte it is broadcast in, or -1. */
+        public int wakeByte = -1;
 
         public boolean supportsCompression() {
             return (capabilities & CAPABILITY_COMPRESSION) != 0;
+        }
+
+        /** Whether this display says what it is showing at all. */
+        public boolean saysWhatItShows() {
+            return imageCrc >= 0;
+        }
+
+        /** Whether what it shows is the picture that was sent with the given dataVer. */
+        public boolean shows(final long dataVersion) {
+            return imageCrc >= 0 && dataVersion != 0
+                    && imageCrc == OEPLProtocol.imageCrc(dataVersion);
+        }
+
+        /** Whether the panel is showing a screen the display drew itself. */
+        public boolean showsItsOwnScreen() {
+            return imageCrc == OEPLProtocol.IMAGE_CRC_OWN_SCREEN;
+        }
+
+        /** Why it last woke, one of {@code OEPLProtocol.WOKE_*}, or -1 when it does not say. */
+        public int wakeReason() {
+            return wakeByte < 0 ? -1 : wakeByte & 0x0f;
+        }
+
+        /**
+         * How many such events it has had since the last time one was dealt with. It is the
+         * counter that makes the reason usable: the reason alone is a state that stays put, so
+         * without it one tap cannot be told from the same tap still being reported.
+         */
+        public int wakeEvents() {
+            return wakeByte < 0 ? -1 : (wakeByte >> 4) & 0x0f;
+        }
+
+        /** Whether it says it has started over, and so cannot still be showing our picture. */
+        public boolean wokeFromRestart() {
+            return wakeByte >= 0 && OEPLProtocol.wokeFromRestart(wakeReason());
         }
 
         public static Advertisement parse(final byte[] raw) {
@@ -992,6 +1202,12 @@ public final class OEPLUpdateScheduler {
             a.batteryMillivolts = u16(raw, 7);
             a.temperature = raw[9]; // signed, degrees celsius
             a.counter = raw[10] & 0xff;
+            if (raw.length >= 13) {
+                a.imageCrc = u16(raw, 11);
+            }
+            if (raw.length >= 14) {
+                a.wakeByte = raw[13] & 0xff;
+            }
             return a;
         }
 

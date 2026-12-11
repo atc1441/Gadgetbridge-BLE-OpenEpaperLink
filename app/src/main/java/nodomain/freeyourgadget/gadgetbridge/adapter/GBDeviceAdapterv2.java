@@ -252,7 +252,27 @@ public class GBDeviceAdapterv2 extends ListAdapter<GBDevice, GBDeviceAdapterv2.V
         // the phone's own wording for a moment: "16:42", "Yesterday 16:42", "14 Oct, 16:42"
         final CharSequence stamp = DateUtils.getRelativeDateTimeString(context, when,
                 DateUtils.MINUTE_IN_MILLIS, DateUtils.WEEK_IN_MILLIS, 0);
-        return context.getString(R.string.controlcenter_state_and_time, state, stamp);
+        final String line = context.getString(R.string.controlcenter_state_and_time, state, stamp);
+
+        // And when it was last heard from, for a device that speaks up on its own. That is the
+        // other half of the question: the time above says whether what the device shows is
+        // current, this one says whether the device is still there. A display whose picture
+        // needed no change for a day is fine; the same display not heard from since yesterday
+        // is out of battery or off the wall, and from the picture's date alone the two look
+        // exactly the same. Always shown once it is known, including right after an update
+        // when it says much the same thing: a field that comes and goes is read as a fault.
+        final long heard = device.getDeviceCoordinator().getLastHeardMillis(device);
+        if (heard <= 0 || heard > System.currentTimeMillis() + DateUtils.MINUTE_IN_MILLIS) {
+            return line;
+        }
+        // As a span rather than as a clock time: "seen 5 min ago" is read without working
+        // anything out, where "seen 14:48" has to be held against the time of day first. The
+        // abbreviated form is the phone's own short wording, so it stays short in every
+        // language - and the line already carries a clock time for the picture.
+        final CharSequence span = DateUtils.getRelativeTimeSpanString(heard,
+                System.currentTimeMillis(), DateUtils.MINUTE_IN_MILLIS,
+                DateUtils.FORMAT_ABBREV_RELATIVE);
+        return context.getString(R.string.controlcenter_state_and_heard, line, span);
     }
 
     private static void setDevicePicture(final ViewHolder holder, final Bitmap picture) {

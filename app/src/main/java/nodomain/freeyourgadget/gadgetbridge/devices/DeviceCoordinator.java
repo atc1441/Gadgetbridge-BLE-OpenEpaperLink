@@ -1196,6 +1196,22 @@ public interface DeviceCoordinator {
     }
 
     /**
+     * When this device was last heard from without being connected to - an advertisement, a
+     * broadcast, whatever it sends on its own - as a timestamp, which the device list shows
+     * beside the name.
+     * <p>
+     * Only devices that say something while nobody is talking to them answer this. It is a
+     * different fact from {@link #getLastUpdateMillis}: a display can be up to date, because
+     * nothing has changed worth sending, and have been off the air for a day. The first number
+     * says whether its content is current, this one whether the device is still there at all.
+     *
+     * @return the timestamp, or 0 when nothing is known
+     */
+    default long getLastHeardMillis(@NonNull final GBDevice device) {
+        return 0L;
+    }
+
+    /**
      * The battery level to show while the device is not connected, in percent, or
      * {@link GBDevice#BATTERY_UNKNOWN} when nothing is known.
      * <p>

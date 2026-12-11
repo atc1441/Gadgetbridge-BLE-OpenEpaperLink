@@ -1236,6 +1236,12 @@
             android:parentActivityName=".activities.devicesettings.DeviceSettingsActivity" />
 
         <activity
+            android:name=".devices.atcbleoeplweather.OEPLLogActivity"
+            android:exported="false"
+            android:label="@string/oepl_log_title"
+            android:parentActivityName=".devices.atcbleoeplweather.ATCBLEOEPLWeatherInfoActivity" />
+
+        <activity
             android:name=".devices.atcbleoeplweather.OEPLToolsActivity"
             android:exported="false"
             android:label="@string/oepl_tools_title"

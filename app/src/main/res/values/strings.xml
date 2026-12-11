@@ -246,6 +246,8 @@
     <string name="pref_title_general_prefs_key_sort_by_last_connected_ts">Sort by last connection date</string>
     <string name="pref_title_device_sort_order">Order of the device list</string>
     <string name="controlcenter_state_and_time">%1$s · %2$s</string>
+    <!-- when a device was last heard from on its own, after its state and the time of its last update -->
+    <string name="controlcenter_state_and_heard">%1$s · seen %2$s</string>
     <string name="pref_summary_device_sort_order">What decides which device is at the top</string>
     <string name="pref_title_display_name_tags">Name tags on every display</string>
     <string name="pref_summary_display_name_tags">Puts each display\'s own Bluetooth name in its top left corner, black on white, so you can tell a wall of identical panels apart</string>
@@ -5401,6 +5403,28 @@
     <string name="oepl_info_settings_version">Settings version</string>
     <string name="oepl_info_reported">Reported</string>
     <string name="oepl_info_address">Address</string>
+    <string name="oepl_info_started">Started</string>
+    <string name="oepl_info_last_advert">Last advertisement</string>
+    <string name="oepl_info_action_log">Log</string>
+    <string name="oepl_log_title">Log</string>
+    <string name="oepl_log_summary">%1$d entries, %2$d kB — newest first</string>
+    <string name="oepl_log_empty">Nothing logged for this display yet.</string>
+    <string name="oepl_log_share">Share</string>
+    <string name="oepl_log_clear">Clear</string>
+    <string name="oepl_info_shows">Showing</string>
+    <string name="oepl_info_shows_ours">the picture we sent</string>
+    <string name="oepl_info_shows_own">a screen of its own</string>
+    <string name="oepl_info_shows_other">another picture</string>
+    <string name="oepl_info_woke">Last woke for</string>
+    <string name="oepl_woke_nothing">nothing pending</string>
+    <string name="oepl_woke_restart">a restart</string>
+    <string name="oepl_woke_first_start">its first start</string>
+    <string name="oepl_woke_watchdog">a watchdog restart</string>
+    <string name="oepl_woke_gpio">a GPIO</string>
+    <string name="oepl_woke_nfc">an NFC tap</string>
+    <string name="oepl_woke_button">button %1$d</string>
+    <string name="oepl_woke_failed_firmware">a firmware that did not take</string>
+    <string name="oepl_woke_network_scan">a network scan</string>
     <string name="oepl_info_result">Result</string>
     <string name="oepl_info_result_ok">accepted</string>
     <string name="oepl_info_result_unchanged">unchanged, nothing sent</string>

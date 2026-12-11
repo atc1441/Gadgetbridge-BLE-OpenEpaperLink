@@ -48,6 +48,24 @@ public final class OEPLProtocol {
     public static final int CMD_SET_LED = 21;
     public static final int CMD_DEEPSLEEP = 20;
     public static final int CMD_REBOOT = 23;
+    /**
+     * What the panel is showing right now, answered with {@link #ACK_IMG_VER}. The
+     * advertisement carries a sixteen bit summary of the same thing; this is the whole of it,
+     * for a client that has a connection open anyway and wants certainty.
+     */
+    /**
+     * Everything the display knows about itself in one answer, {@link #ACK_SYSINFO}: what
+     * firmware it is running and when that was built, what it is measuring, how long it has
+     * been up. Takes nothing and changes nothing.
+     * <p>
+     * The firmware version is why this is asked. It is in the advertisement as well, but an
+     * advertisement is only ever parsed when the phone happens to be listening for one - so a
+     * display that was given a new firmware went on being listed under the old version until
+     * some background scan caught up with it, which on a phone with the listening switched off
+     * is never.
+     */
+    public static final int CMD_GET_SYSINFO = 33;
+    public static final int CMD_GET_IMG_VER = 35;
     public static final int CMD_AVAIL_DATA = 100;
     public static final int CMD_BLOCK_DATA = 101;
 
@@ -62,6 +80,10 @@ public final class OEPLProtocol {
     public static final int ACK_DYNAMIC_READ = 205;
     public static final int ERR_FILE_TOO_BIG = 208;
     public static final int ACK_DEBUG_INFO = 209;
+    /** The answer to {@link #CMD_GET_SYSINFO}; see {@link #systemInfo}. */
+    public static final int ACK_SYSINFO = 213;
+    /** The answer to {@link #CMD_GET_IMG_VER}; see {@link #shownImage}. */
+    public static final int ACK_IMG_VER = 215;
     /**
      * The answer to a command the display does not know - the only one that does not start
      * with a zero byte. An older firmware answers this to anything that was added after it.
@@ -112,6 +134,178 @@ public final class OEPLProtocol {
         buf.put((byte) 0x00);                 // dataTypeArgument, selects the drawing LUT
         buf.putShort((short) 0);              // nextCheckIn, only meaningful in OEPL mode
         return buf.array();
+    }
+
+    // ------------------------------------------------------------------ what the display is
+
+    /**
+     * What the display says about itself, as much of {@link #ACK_SYSINFO} as is worth keeping.
+     * <p>
+     * The record describes its own shape: the first byte says which layout it is and the second
+     * how long the fixed part is, which is also where the build stamp begins. So a reader can
+     * follow a record that has grown in the middle instead of mis-reading it, and that second
+     * byte is used rather than a hardcoded offset for exactly that reason.
+     */
+    public static final class SystemInfo {
+        /** Which layout this record is. */
+        public final int record;
+        /** The firmware the display is running, the same number the advertisement carries. */
+        public final int firmwareVersion;
+        public final int batteryMillivolts;
+        /** What the panel last reported, which only means anything after a refresh. */
+        public final int panelTemperature;
+        /** Milliseconds since it started, which is how long ago it last restarted. */
+        public final long uptimeMillis;
+        /** When that firmware was built, as it writes it, or empty when it does not say. */
+        public final String built;
+
+        SystemInfo(final int record, final int firmwareVersion, final int batteryMillivolts,
+                   final int panelTemperature, final long uptimeMillis, final String built) {
+            this.record = record;
+            this.firmwareVersion = firmwareVersion;
+            this.batteryMillivolts = batteryMillivolts;
+            this.panelTemperature = panelTemperature;
+            this.uptimeMillis = uptimeMillis;
+            this.built = built;
+        }
+    }
+
+    /** Decodes {@link #ACK_SYSINFO}, or null when there is not even a fixed part to read. */
+    public static SystemInfo systemInfo(final byte[] frame) {
+        if (frame == null || frame.length < 2 + 16) {
+            return null;
+        }
+        final ByteBuffer buf = ByteBuffer.wrap(frame).order(ByteOrder.LITTLE_ENDIAN);
+        buf.position(2);                        // skip the echoed notification id
+        final int record = buf.get() & 0xff;
+        final int fixed = buf.get() & 0xff;     // where the build stamp starts
+        final int firmware = buf.getShort() & 0xffff;
+        buf.getShort();                         // capabilities, which the advertisement carries
+        final int battery = buf.getShort() & 0xffff;
+        buf.getShort();                         // ADC temperature, raw
+        buf.get();                              // ADC temperature, degrees
+        final int panel = buf.get();            // signed degrees, as the panel reported them
+        final long uptime = buf.getInt() & 0xffffffffL;
+
+        String built = "";
+        // the length byte sits at the end of the fixed part, with the text behind it
+        if (fixed > 0 && frame.length > 2 + fixed) {
+            final int length = frame[2 + fixed] & 0xff;
+            final int from = 2 + fixed + 1;
+            if (length > 0 && from + length <= frame.length) {
+                built = new String(frame, from, length, java.nio.charset.StandardCharsets.US_ASCII)
+                        .trim();
+            }
+        }
+        return new SystemInfo(record, firmware, battery, panel, uptime, built);
+    }
+
+    // ------------------------------------------------------------------ what the panel shows
+
+    /**
+     * What the panel is showing, as the display answers {@link #CMD_GET_IMG_VER}.
+     * <p>
+     * The identifier is the dataVer the picture was announced with, so the phone can compare it
+     * against what it last sent. Zero means the display is showing something it drew itself -
+     * its status screen or its clock - which is what a display looks like after a reboot.
+     */
+    public static final class ShownImage {
+        /** The dataVer of the picture on the panel, or 0 for a screen the display drew itself. */
+        public final long dataVersion;
+        /** The display's own sixteen bit summary of it, the same one the advertisement carries. */
+        public final int crc;
+        /** Which of the display's image slots it came out of, or -1 for none. */
+        public final int slot;
+
+        ShownImage(final long dataVersion, final int crc, final int slot) {
+            this.dataVersion = dataVersion;
+            this.crc = crc;
+            this.slot = slot;
+        }
+
+        /** True while the panel is showing a screen of the display's own making. */
+        public boolean isOwnScreen() {
+            return dataVersion == 0;
+        }
+
+        /** True when this is the picture that was sent with the given dataVer. */
+        public boolean is(final long dataVersion) {
+            return dataVersion != 0 && this.dataVersion == (dataVersion & 0xffffffffL);
+        }
+    }
+
+    /** Decodes {@link #ACK_IMG_VER}, or null when the frame is too short to hold it. */
+    public static ShownImage shownImage(final byte[] frame) {
+        if (frame == null || frame.length < 2 + 11) {
+            return null;
+        }
+        final ByteBuffer buf = ByteBuffer.wrap(frame).order(ByteOrder.LITTLE_ENDIAN);
+        buf.position(2);                       // skip the echoed notification id
+        final long version = buf.getLong();
+        final int crc = buf.getShort() & 0xffff;
+        final int slot = buf.get() & 0xff;
+        return new ShownImage(version, crc, slot == 0xff ? -1 : slot);
+    }
+
+    /**
+     * The sixteen bit summary the display broadcasts of the picture it is showing, worked out
+     * for a picture of our own: CRC-16/CCITT-FALSE over the eight bytes of the dataVer exactly
+     * as {@link #availableData} wrote them.
+     * <p>
+     * This is what makes a reboot visible without a connection. The phone knows the dataVer it
+     * last got onto the panel, so it knows the value the panel ought to be broadcasting; a
+     * display that broadcasts anything else is showing something else.
+     */
+    public static int imageCrc(final long dataVersion) {
+        final byte[] eight = new byte[8];
+        long value = dataVersion & 0xffffffffL;   // as availableData widens it
+        for (int i = 0; i < eight.length; i++) {
+            eight[i] = (byte) (value & 0xff);
+            value >>>= 8;
+        }
+        return crc16(eight);
+    }
+
+    /** CRC-16/CCITT-FALSE: polynomial 0x1021, starting at 0xffff, nothing reflected or added. */
+    public static int crc16(final byte[] data) {
+        int crc = 0xffff;
+        for (final byte b : data) {
+            crc ^= (b & 0xff) << 8;
+            for (int bit = 0; bit < 8; bit++) {
+                crc = (crc & 0x8000) != 0 ? ((crc << 1) ^ 0x1021) & 0xffff : (crc << 1) & 0xffff;
+            }
+        }
+        return crc;
+    }
+
+    /**
+     * What a display broadcasts while it shows a screen of its own: the summary of a dataVer of
+     * zero. Not written out as a number, because it is nothing but what the line above makes of
+     * eight zero bytes.
+     */
+    public static final int IMAGE_CRC_OWN_SCREEN = imageCrc(0L);
+
+    // Why a display last woke, as the advertisement reports it: four bits, with the values the
+    // radio protocol uses passing straight through and the handful that do not fit in a nibble
+    // given a code of their own.
+    public static final int WOKE_NOTHING_PENDING = 0;
+    public static final int WOKE_BOOT = 1;
+    public static final int WOKE_GPIO = 2;
+    public static final int WOKE_NFC = 3;
+    public static final int WOKE_BUTTON_1 = 4;
+    public static final int WOKE_BUTTON_2 = 5;
+    public static final int WOKE_BUTTON_3 = 6;
+    public static final int WOKE_FAILED_FIRMWARE = 7;
+    public static final int WOKE_FIRST_BOOT = 8;
+    public static final int WOKE_NETWORK_SCAN = 9;
+    public static final int WOKE_WATCHDOG = 10;
+
+    /**
+     * Whether a wake-up reason is a display that has started over. All three of them lose the
+     * picture: the panel then shows whatever the firmware draws for itself.
+     */
+    public static boolean wokeFromRestart(final int reason) {
+        return reason == WOKE_BOOT || reason == WOKE_FIRST_BOOT || reason == WOKE_WATCHDOG;
     }
 
     /** Wraps one 4 KiB slice of the payload with its length and checksum. */

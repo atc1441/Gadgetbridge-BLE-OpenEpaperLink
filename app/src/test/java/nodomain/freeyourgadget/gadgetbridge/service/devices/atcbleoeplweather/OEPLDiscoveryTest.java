@@ -23,6 +23,7 @@ import static org.junit.Assert.assertTrue;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothDevice;
 import android.bluetooth.le.ScanFilter;
+import android.content.SharedPreferences;
 import android.os.ParcelUuid;
 import android.util.SparseArray;
 
@@ -36,8 +37,11 @@ import org.robolectric.Shadows;
 
 import java.util.Collection;
 
+import nodomain.freeyourgadget.gadgetbridge.GBApplication;
 import nodomain.freeyourgadget.gadgetbridge.devices.atcbleoeplweather.ATCBLEOEPLWeatherCoordinator;
+import nodomain.freeyourgadget.gadgetbridge.impl.GBDevice;
 import nodomain.freeyourgadget.gadgetbridge.impl.GBDeviceCandidate;
+import nodomain.freeyourgadget.gadgetbridge.model.DeviceType;
 
 /**
  * Which tags the discovery list picks up.
@@ -99,6 +103,40 @@ public class OEPLDiscoveryTest {
         }
         assertTrue("no filter on the 0x1337 service", service);
         assertTrue("no filter on the 0x1337 manufacturer data", manufacturer);
+    }
+
+    /**
+     * What the device list reads for "seen": the newest proof that the display was there,
+     * whichever kind it was.
+     * <p>
+     * An advertisement picked up in passing is one. A connection the display answered on is a
+     * better one, and that is why the newest of them is taken: a display that was written to a
+     * minute ago must not be listed as last seen an hour ago just because nobody happened to be
+     * scanning since. The two are collected quite separately - one by a background scan, the
+     * other by the link - and either can be the newer.
+     */
+    @Test
+    public void lastSeenIsTheNewestProofOfContact() {
+        final String address = "FF:FC:4F:05:E4:51";
+        final GBDevice device = new GBDevice(address, "ATC_E451", null, null,
+                DeviceType.OEPL_WEATHER_DISPLAY);
+        final SharedPreferences prefs = GBApplication.getDeviceSpecificSharedPrefs(address);
+        prefs.edit().clear().apply();
+        assertEquals("nothing known about it yet", 0L, coordinator.getLastHeardMillis(device));
+
+        final long now = System.currentTimeMillis();
+        prefs.edit().putLong(OEPLStatusStore.LAST_ADVERT_MILLIS, now - 3600_000L).apply();
+        assertEquals("heard an hour ago and nothing since",
+                now - 3600_000L, coordinator.getLastHeardMillis(device));
+
+        // then it answered on the link, which is the stronger proof and the newer one
+        OEPLStatusStore.recordConnect(address);
+        assertTrue("a connection counts as having been seen",
+                coordinator.getLastHeardMillis(device) >= now);
+
+        // and an advertisement heard after that moves it on again
+        prefs.edit().putLong(OEPLStatusStore.LAST_ADVERT_MILLIS, now + 60_000L).apply();
+        assertEquals(now + 60_000L, coordinator.getLastHeardMillis(device));
     }
 
     private GBDeviceCandidate candidate(@Nullable final String name, final boolean withService,

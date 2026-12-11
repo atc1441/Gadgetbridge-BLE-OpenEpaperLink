@@ -45,6 +45,7 @@ import nodomain.freeyourgadget.gadgetbridge.impl.GBDevice;
 import nodomain.freeyourgadget.gadgetbridge.service.devices.atcbleoeplweather.HomeAssistantClient;
 import nodomain.freeyourgadget.gadgetbridge.service.devices.atcbleoeplweather.OEPLContentSync;
 import nodomain.freeyourgadget.gadgetbridge.service.devices.atcbleoeplweather.OEPLPrefs;
+import nodomain.freeyourgadget.gadgetbridge.service.devices.atcbleoeplweather.OEPLProtocol;
 import nodomain.freeyourgadget.gadgetbridge.service.devices.atcbleoeplweather.OEPLQuietHours;
 import nodomain.freeyourgadget.gadgetbridge.service.devices.atcbleoeplweather.OEPLStatusStore;
 import nodomain.freeyourgadget.gadgetbridge.service.devices.atcbleoeplweather.OEPLTagTypes;
@@ -111,6 +112,11 @@ public class ATCBLEOEPLWeatherInfoActivity extends AbstractGBActivity {
         });
         findViewById(R.id.oepl_info_pick_design).setOnClickListener(v -> {
             final Intent intent = new Intent(this, OEPLDesignPickerActivity.class);
+            intent.putExtra(GBDevice.EXTRA_DEVICE, device);
+            startActivity(intent);
+        });
+        findViewById(R.id.oepl_info_log).setOnClickListener(v -> {
+            final Intent intent = new Intent(this, OEPLLogActivity.class);
             intent.putExtra(GBDevice.EXTRA_DEVICE, device);
             startActivity(intent);
         });
@@ -210,6 +216,15 @@ public class ATCBLEOEPLWeatherInfoActivity extends AbstractGBActivity {
         row(getString(R.string.oepl_info_state), String.valueOf(device.getStateString(this)));
         final long seen = p.getLong(OEPLPrefs.LAST_SEEN_MILLIS, 0L);
         row(getString(R.string.oepl_info_last_seen), seen > 0 ? ago(seen) : dash());
+        // Kept apart from the line above, which counts being talked to as being seen. This one
+        // is the display speaking up on its own, which is what says it is still on the wall
+        // with a battery in it - and it is the moment the device list shows.
+        final long advert = p.getLong(OEPLStatusStore.LAST_ADVERT_MILLIS, 0L);
+        if (advert > 0) {
+            final int counter = p.getInt(OEPLStatusStore.LAST_COUNTER, -1);
+            row(getString(R.string.oepl_info_last_advert),
+                    ago(advert) + (counter >= 0 ? ", #" + counter : ""));
+        }
 
         final int rssi = p.getInt(OEPLStatusStore.LAST_RSSI, 0);
         if (rssi != 0) {
@@ -314,9 +329,19 @@ public class ATCBLEOEPLWeatherInfoActivity extends AbstractGBActivity {
                     + " (" + (width * height / 8) + " B/Ebene)");
         }
         row(getString(R.string.oepl_info_rotation), rotationDegrees() + "°");
+        shownAndWoke(p);
         final int firmware = p.getInt(OEPLPrefs.DETECTED_FIRMWARE, -1);
         if (firmware > 0) {
-            row(getString(R.string.oepl_info_firmware), String.valueOf(firmware));
+            final String built = p.getString(OEPLStatusStore.FIRMWARE_BUILT, "");
+            row(getString(R.string.oepl_info_firmware), firmware
+                    + (built.isEmpty() ? "" : " (" + built + ")"));
+        }
+        // How long ago it last started, which is the other half of a restart being detected:
+        // an uptime of a few minutes on a display that has hung there for weeks says what
+        // happened to the picture.
+        final long started = p.getLong(OEPLStatusStore.STARTED_MILLIS, 0L);
+        if (started > 0) {
+            row(getString(R.string.oepl_info_started), ago(started));
         }
         final int settings = p.getInt(OEPLStatusStore.SETTINGS_VERSION, -1);
         if (settings > 0) {
@@ -327,6 +352,58 @@ public class ATCBLEOEPLWeatherInfoActivity extends AbstractGBActivity {
             row(getString(R.string.oepl_info_reported), summary);
         }
         row(getString(R.string.oepl_info_address), device.getAddress());
+    }
+
+    /**
+     * What the display last said about its own panel: whether the picture on it is the one that
+     * was sent to it, and why it last woke. Both are left out for a display whose firmware does
+     * not report them, rather than shown as a dash - there is a difference between a display
+     * that says nothing and a display with nothing to say.
+     */
+    private void shownAndWoke(final SharedPreferences p) {
+        if (p.contains(OEPLStatusStore.SHOWN_IMAGE_IS_OURS)) {
+            final boolean ours = p.getBoolean(OEPLStatusStore.SHOWN_IMAGE_IS_OURS, false);
+            final long version = p.getLong(OEPLStatusStore.SHOWN_IMAGE_VERSION, 0L);
+            row(getString(R.string.oepl_info_shows), ours
+                    ? getString(R.string.oepl_info_shows_ours)
+                    : (version == 0 ? getString(R.string.oepl_info_shows_own)
+                    : getString(R.string.oepl_info_shows_other)));
+        }
+        final int woke = p.getInt(OEPLStatusStore.LAST_WAKE_REASON, -1);
+        if (woke >= 0) {
+            final long at = p.getLong(OEPLStatusStore.LAST_WAKE_MILLIS, 0L);
+            row(getString(R.string.oepl_info_woke),
+                    wokeText(woke) + (at > 0 ? ", " + ago(at) : ""));
+        }
+    }
+
+    /** The wake-up reason in the reader's language; see {@code OEPLProtocol.WOKE_*}. */
+    private String wokeText(final int reason) {
+        switch (reason) {
+            case OEPLProtocol.WOKE_NOTHING_PENDING:
+                return getString(R.string.oepl_woke_nothing);
+            case OEPLProtocol.WOKE_BOOT:
+                return getString(R.string.oepl_woke_restart);
+            case OEPLProtocol.WOKE_GPIO:
+                return getString(R.string.oepl_woke_gpio);
+            case OEPLProtocol.WOKE_NFC:
+                return getString(R.string.oepl_woke_nfc);
+            case OEPLProtocol.WOKE_BUTTON_1:
+            case OEPLProtocol.WOKE_BUTTON_2:
+            case OEPLProtocol.WOKE_BUTTON_3:
+                return getString(R.string.oepl_woke_button,
+                        reason - OEPLProtocol.WOKE_BUTTON_1 + 1);
+            case OEPLProtocol.WOKE_FAILED_FIRMWARE:
+                return getString(R.string.oepl_woke_failed_firmware);
+            case OEPLProtocol.WOKE_FIRST_BOOT:
+                return getString(R.string.oepl_woke_first_start);
+            case OEPLProtocol.WOKE_NETWORK_SCAN:
+                return getString(R.string.oepl_woke_network_scan);
+            case OEPLProtocol.WOKE_WATCHDOG:
+                return getString(R.string.oepl_woke_watchdog);
+            default:
+                return String.valueOf(reason);
+        }
     }
 
     private void lastTransfer(final SharedPreferences p) {

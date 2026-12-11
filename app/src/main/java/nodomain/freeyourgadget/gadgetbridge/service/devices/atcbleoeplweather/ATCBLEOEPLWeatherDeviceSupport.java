@@ -118,6 +118,11 @@ public class ATCBLEOEPLWeatherDeviceSupport extends AbstractBTLESingleDeviceSupp
     private boolean forced;
     /** True for the connection made right after pairing. */
     private boolean firstConnection;
+    /**
+     * Whether this connection has already been written down as contact. Cleared per
+     * connection; see {@link #noteContact}.
+     */
+    private boolean contactNoted;
     /** True while a configuration read the user asked for is outstanding. */
     private boolean configReadRequested;
     /** Set once this display has been told to go quiet, so nothing else is offered to it. */
@@ -233,11 +238,28 @@ public class ATCBLEOEPLWeatherDeviceSupport extends AbstractBTLESingleDeviceSupp
             return builder;
         }
 
+        contactNoted = false;
+        OEPLEventLog.note(getDevice().getAddress(), OEPLEventLog.LINK,
+                "on the line, asking what it is and what it shows");
         builder.write(OEPLProtocol.UUID_CHARACTERISTIC, OEPLProtocol.command(OEPLProtocol.CMD_GET_INFOS));
         builder.sleep(150);
         // the hardware description is the authoritative source for geometry and colour count
         builder.write(OEPLProtocol.UUID_CHARACTERISTIC,
                 OEPLProtocol.command(OEPLProtocol.CMD_READ_DYNAMIC_TYPE));
+        builder.sleep(150);
+        // And what is actually on the panel. The phone remembers the picture it last got
+        // through, and skips the transfer when the freshly rendered one is identical - which is
+        // the right thing to do right up until the display restarts and draws its own screen
+        // over it. Asking costs one frame on a connection that is open anyway, and an older
+        // firmware that does not know the command answers that it does not and changes nothing.
+        builder.write(OEPLProtocol.UUID_CHARACTERISTIC,
+                OEPLProtocol.command(OEPLProtocol.CMD_GET_IMG_VER));
+        builder.sleep(150);
+        // And what it is running. The firmware version is in the advertisement too, but an
+        // advertisement is only read when the phone happens to be listening - so a display
+        // that was given a new firmware kept being listed under the old one.
+        builder.write(OEPLProtocol.UUID_CHARACTERISTIC,
+                OEPLProtocol.command(OEPLProtocol.CMD_GET_SYSINFO));
 
         // ...and if neither question is answered in a way we can use, the catalogue answers
         // instead. Not every firmware implements the configuration commands - the two that
@@ -556,6 +578,23 @@ public class ATCBLEOEPLWeatherDeviceSupport extends AbstractBTLESingleDeviceSupp
         return fallback.valid ? fallback : null;
     }
 
+    /**
+     * The display has answered something, so it was there - and that is worth writing down
+     * wherever the picture ended up. A transfer that goes through, a picture skipped as
+     * unchanged, a command: all of them are proof, and the display being out of reach is the
+     * one thing none of them can be confused with.
+     * <p>
+     * Once per connection, because this is a file write and a firmware transfer answers a
+     * thousand times.
+     */
+    private synchronized void noteContact() {
+        if (contactNoted) {
+            return;
+        }
+        contactNoted = true;
+        OEPLStatusStore.recordConnect(getDevice().getAddress());
+    }
+
     @Override
     public boolean onCharacteristicChanged(final BluetoothGatt gatt,
                                            final BluetoothGattCharacteristic characteristic,
@@ -578,6 +617,7 @@ public class ATCBLEOEPLWeatherDeviceSupport extends AbstractBTLESingleDeviceSupp
         }
         final int opcode = value[1] & 0xff;
         LOG.debug("tag -> host: {} ({} bytes)", StringUtils.bytesToHex(new byte[]{value[1]}), value.length);
+        noteContact();
 
         switch (opcode) {
             case OEPLProtocol.CMD_GET_INFOS:
@@ -588,6 +628,12 @@ public class ATCBLEOEPLWeatherDeviceSupport extends AbstractBTLESingleDeviceSupp
                 return true;
             case OEPLProtocol.ACK_DEBUG_INFO:
                 handleDebugInfo(value);
+                return true;
+            case OEPLProtocol.ACK_IMG_VER:
+                handleShownImage(value);
+                return true;
+            case OEPLProtocol.ACK_SYSINFO:
+                handleSystemInfo(value);
                 return true;
             case OEPLProtocol.ACK_COMMAND:
                 return acknowledgeCommand();
@@ -629,7 +675,11 @@ public class ATCBLEOEPLWeatherDeviceSupport extends AbstractBTLESingleDeviceSupp
     private void handleConfiguration(final byte[] value) {
         config = OEPLDisplayConfig.parse(value);
         LOG.info("display reports {}", config);
-        OEPLStatusStore.recordConnect(getDevice().getAddress());
+        OEPLEventLog.note(getDevice().getAddress(), OEPLEventLog.PANEL,
+                "settings say ", config.bufferWidth, "x", config.bufferHeight, ", ",
+                config.colorCount(), " colours, type 0x",
+                Integer.toHexString(config.hardwareType));
+        // contact itself is written down for every answer the display gives, see noteContact
         OEPLStatusStore.recordConfig(getDevice().getAddress(), config);
         if (!config.valid) {
             LOG.error("could not make sense of the display configuration, raw {}",
@@ -776,9 +826,14 @@ public class ATCBLEOEPLWeatherDeviceSupport extends AbstractBTLESingleDeviceSupp
         // kept so the app can show what the display was last asked to show, and used as the
         // device's own icon
         OEPLStatusStore.storePreview(getContext(), address, card, rotation(prefs, panel));
+        OEPLEventLog.note(address, OEPLEventLog.DRAW, OEPLPrefs.contentType(prefs), " at ",
+                card.getWidth(), "x", card.getHeight(), ", ", encoded.length / 1024, " kB packed",
+                forced ? ", asked for whatever it looks like" : "");
 
         if (!forced && crc == prefs.getLong(OEPLPrefs.LAST_IMAGE_CRC, 0L)) {
             LOG.info("rendered card is unchanged, skipping the transfer entirely");
+            OEPLEventLog.note(address, OEPLEventLog.SAME,
+                    "byte for byte what the panel already has, nothing sent");
             OEPLStatusStore.recordUnchanged(address);
             cancelWatchdog();
             OEPLUpdateScheduler.noteSuccess(getContext(), address);
@@ -792,6 +847,8 @@ public class ATCBLEOEPLWeatherDeviceSupport extends AbstractBTLESingleDeviceSupp
             // of its own, which will be drawn against the panel as it now stands.
             LOG.info("the panel moved from {}x{} while drawing, dropping this picture",
                     panel.bufferWidth, panel.bufferHeight);
+            OEPLEventLog.note(address, OEPLEventLog.FAIL, "the panel was described again while "
+                    + "this card was being drawn, so it is drawn once more");
             return;
         }
         pendingCrc = crc;
@@ -823,6 +880,10 @@ public class ATCBLEOEPLWeatherDeviceSupport extends AbstractBTLESingleDeviceSupp
             return;
         }
         LOG.info("dynamic hardware read: {}", dynamic);
+        OEPLEventLog.note(getDevice().getAddress(), OEPLEventLog.PANEL,
+                "hardware says ", dynamic.bufferWidth, "x", dynamic.bufferHeight, ", ",
+                dynamic.colorCount(), " colours, type 0x",
+                Integer.toHexString(dynamic.hardwareType));
         OEPLStatusStore.recordConfig(getDevice().getAddress(), dynamic);
         final boolean changed = config == null
                 || config.bufferWidth != dynamic.bufferWidth
@@ -858,6 +919,77 @@ public class ATCBLEOEPLWeatherDeviceSupport extends AbstractBTLESingleDeviceSupp
             forced = true;
             pushUpdateIfNeeded();
         }
+    }
+
+    /**
+     * What the display says about itself: the firmware it is running, when that was built, and
+     * what it is measuring right now.
+     * <p>
+     * This is where the firmware version in the overview comes from. It is in every
+     * advertisement as well, but an advertisement is only ever parsed while the phone is
+     * listening for one - which it does in the background only when that is switched on, and
+     * only when the Bluetooth controller can batch it. A display given a new firmware was
+     * therefore listed under its old version indefinitely. Asked over the link, it is right
+     * from the next connection on.
+     */
+    private void handleSystemInfo(final byte[] value) {
+        final OEPLProtocol.SystemInfo info = OEPLProtocol.systemInfo(value);
+        if (info == null) {
+            return;
+        }
+        final String address = getDevice().getAddress();
+        LOG.info("{} runs firmware {} ({}), up for {} s, {} mV", address, info.firmwareVersion,
+                info.built.isEmpty() ? "no build stamp" : info.built,
+                info.uptimeMillis / 1000, info.batteryMillivolts);
+        OEPLEventLog.note(address, OEPLEventLog.PANEL, "firmware ", info.firmwareVersion,
+                info.built.isEmpty() ? "" : ", built " + info.built,
+                ", up for ", info.uptimeMillis / 60000, " min");
+        OEPLStatusStore.recordSystemInfo(address, info);
+        if (info.batteryMillivolts > 1000 && info.batteryMillivolts < 5000) {
+            reportBattery(info.batteryMillivolts);
+        }
+    }
+
+    /**
+     * What the display says is on its panel.
+     * <p>
+     * The phone skips a transfer whose picture is byte for byte the one it last got through -
+     * which is right as long as the panel is still showing it. A display that restarts is not:
+     * it comes up drawing a screen of its own, and from then on the identifier it reports is
+     * zero rather than the dataVer of our picture. Without this the panel kept that screen
+     * until the content itself happened to change, which on a quiet evening is the next
+     * morning.
+     * <p>
+     * It also covers the case the advertisement cannot: a display that restarted while nobody
+     * was listening for it, which is every display whose opportunistic listening is off.
+     */
+    private void handleShownImage(final byte[] value) {
+        final OEPLProtocol.ShownImage shown = OEPLProtocol.shownImage(value);
+        if (shown == null) {
+            return;
+        }
+        final String address = getDevice().getAddress();
+        final SharedPreferences prefs = GBApplication.getDeviceSpecificSharedPrefs(address);
+        final long ours = prefs.getLong(OEPLPrefs.LAST_IMAGE_CRC, 0L);
+        final boolean mine = shown.is(ours);
+        LOG.info("{} shows {}, which is {} we last sent it", address,
+                shown.isOwnScreen() ? "a screen of its own"
+                        : "image " + Long.toHexString(shown.dataVersion)
+                        + " from slot " + shown.slot,
+                mine ? "what" : "not what");
+        OEPLEventLog.note(address, OEPLEventLog.SHOWS, shown.isOwnScreen()
+                ? "a screen of its own" + (ours == 0L ? "" : ", so our card goes out again")
+                : "image " + Long.toHexString(shown.dataVersion) + " from slot " + shown.slot
+                + (mine ? ", which is ours" : ", which is not ours"));
+        OEPLStatusStore.recordShownImage(address, shown, mine);
+        if (ours == 0L || mine) {
+            return;     // nothing of ours on it yet, or ours is what it shows
+        }
+        prefs.edit().putLong(OEPLPrefs.LAST_IMAGE_CRC, 0L)
+                .putInt(OEPLStatusStore.SHOWN_IMAGE_REACTED, shown.crc)
+                .apply();
+        forced = true;  // the note it would have been skipped against is gone, and so is the skip
+        pushUpdateIfNeeded();
     }
 
     /** Live battery voltage and panel temperature, far more current than the advertisement. */
@@ -1066,20 +1198,34 @@ public class ATCBLEOEPLWeatherDeviceSupport extends AbstractBTLESingleDeviceSupp
             LOG.info("the tag already shows this picture");
         }
         if (alreadyShown) {
+            OEPLEventLog.note(getDevice().getAddress(), OEPLEventLog.SAME,
+                    "the display says it already shows this one");
             OEPLStatusStore.recordUnchanged(getDevice().getAddress());
         }
         if (success && !alreadyShown && !transferIsFirmware) {
             GBApplication.getDeviceSpecificSharedPrefs(getDevice().getAddress()).edit()
                     .putLong(OEPLPrefs.LAST_IMAGE_CRC, pendingCrc)
                     .putLong(OEPLPrefs.LAST_UPDATE_MILLIS, System.currentTimeMillis())
+                    // what the display should be broadcasting from now on, so that the next
+                    // thing it broadcasts instead of this is a change and gets reacted to
+                    .putInt(OEPLStatusStore.SHOWN_IMAGE_REACTED, OEPLProtocol.imageCrc(pendingCrc))
+                    .putLong(OEPLStatusStore.SHOWN_IMAGE_VERSION, pendingCrc & 0xffffffffL)
+                    .putBoolean(OEPLStatusStore.SHOWN_IMAGE_IS_OURS, true)
                     .apply();
             final SharedPreferences settings =
                     GBApplication.getDeviceSpecificSharedPrefs(getDevice().getAddress());
+            final long took = transferStarted > 0
+                    ? System.currentTimeMillis() - transferStarted : 0;
             OEPLStatusStore.recordTransfer(getDevice().getAddress(), transferRawBytes,
-                    payload != null ? payload.length : 0, true,
-                    transferStarted > 0 ? System.currentTimeMillis() - transferStarted : 0,
+                    payload != null ? payload.length : 0, true, took,
                     OEPLPrefs.contentType(settings));
+            OEPLEventLog.note(getDevice().getAddress(), OEPLEventLog.SENT,
+                    (payload != null ? payload.length / 1024 : 0), " kB of ",
+                    transferRawBytes / 1024, " kB raw, in ", took / 1000, ".",
+                    (took % 1000) / 100, " s");
         } else if (!success) {
+            OEPLEventLog.note(getDevice().getAddress(), OEPLEventLog.FAIL,
+                    transferIsFirmware ? "firmware: " : "", reason == null ? "?" : reason);
             OEPLStatusStore.recordFailure(getDevice().getAddress(), reason);
         }
         if (transferIsFirmware) {
@@ -1520,6 +1666,13 @@ public class ATCBLEOEPLWeatherDeviceSupport extends AbstractBTLESingleDeviceSupp
             builder.sleep(150);
             builder.write(OEPLProtocol.UUID_CHARACTERISTIC,
                     OEPLProtocol.command(OEPLProtocol.CMD_READ_DYNAMIC_TYPE));
+            builder.sleep(150);
+            // and what is on the panel, so that the overview is current about that too
+            builder.write(OEPLProtocol.UUID_CHARACTERISTIC,
+                    OEPLProtocol.command(OEPLProtocol.CMD_GET_IMG_VER));
+            builder.sleep(150);
+            builder.write(OEPLProtocol.UUID_CHARACTERISTIC,
+                    OEPLProtocol.command(OEPLProtocol.CMD_GET_SYSINFO));
             builder.queue();
         } catch (final IOException e) {
             configReadRequested = false;

@@ -409,6 +409,28 @@ public class ATCBLEOEPLWeatherCoordinator extends AbstractDeviceCoordinator {
     }
 
     /**
+     * When an advertisement was last heard from this display.
+     * <p>
+     * Every couple of seconds one goes out on the display's own account, carrying its voltage
+     * and its temperature, and the phone picks them up without opening a link. That moment is
+     * what says a display is still on the wall with a battery in it - the picture on it can be
+     * a day old and perfectly correct, because nothing changed worth sending.
+     */
+    @Override
+    public long getLastHeardMillis(@NonNull final GBDevice device) {
+        final SharedPreferences prefs =
+                GBApplication.getDeviceSpecificSharedPrefs(device.getAddress());
+        // The newest proof of contact, whichever kind it was. An advertisement that was picked
+        // up is one; a connection the display answered on is a better one, and a picture it
+        // took is proof twice over - so a display that was just written to must not read as
+        // "last seen an hour ago" because nobody happened to be scanning since.
+        long heard = prefs.getLong(OEPLStatusStore.LAST_ADVERT_MILLIS, 0L);
+        heard = Math.max(heard, prefs.getLong(OEPLPrefs.LAST_SEEN_MILLIS, 0L));
+        heard = Math.max(heard, prefs.getLong(OEPLStatusStore.LAST_CONNECT_MILLIS, 0L));
+        return Math.max(heard, prefs.getLong(OEPLPrefs.LAST_UPDATE_MILLIS, 0L));
+    }
+
+    /**
      * The battery of a display that is asleep, which is almost always. Every advertisement it
      * sends carries its voltage, and every connection reads it again, so the figure on the
      * card is at most one wake-up old - while Gadgetbridge's own battery reading is cleared
